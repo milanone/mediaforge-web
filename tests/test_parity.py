@@ -257,6 +257,16 @@ console.log(JSON.stringify(cases.map(([w, h, cap]) => {
                         (30, 30), (30, 0), (24, 25)):
             self.assertEqual(web.fps_ratio_regular(d, real), self.desk.rapporto_fps_regolare(d, real), (d, real))
 
+    def test_camera_tags_rule_matches_desktop(self):
+        """Phone tags are kept in mp4/mov outputs the same way on both sides."""
+        phone = {"format": {"tags": {"com.android.model": "x", "creation_time": "y"}}}
+        apple = {"format": {"tags": {"com.apple.quicktime.location.ISO6709": "x"}}}
+        plain = {"format": {"tags": {"title": "x"}}}
+        for probe in (phone, apple, plain, {}):
+            for name in ("a.mp4", "a.mov", "a.MP4", "a.mkv"):
+                self.assertEqual(web.phone_tag_args(probe, Path(name)), self.desk.phone_tag_args(probe, Path(name)))
+        self.assertTrue(web.phone_tag_args(phone, Path("a.mp4")))
+
     def test_default_container_matches_desktop(self):
         """The container proposed for a file (the source's own) is the same rule on both sides."""
         if not shutil.which("node"):

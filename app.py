@@ -474,6 +474,17 @@ def build_filters(opts, video, bake_ar=False):
     return filters
 
 
+def phone_tag_args(probe: dict, dst: Path) -> list:
+    """`-movflags use_metadata_tags` when the source carries camera tags (com.android.manufacturer / model /
+    capture.fps, com.apple.quicktime.*) and the output is mp4/mov: ffmpeg otherwise drops every non-standard tag when it
+    writes those containers (mkv keeps them anyway). Date and GPS position are kept either way. Same rule as the
+    desktop."""
+    tags = (probe.get("format") or {}).get("tags") or {}
+    if Path(dst).suffix.lower() in (".mp4", ".mov") and any(k.lower().startswith("com.") for k in tags):
+        return ["-movflags", "use_metadata_tags"]
+    return []
+
+
 def build_maintenance_cmd(src: Path, dst: Path, opts: dict, probe: dict):
     """Remux puro (nessuna ricodifica) per le due utility 'fix tag' di MediaForge:
     fix_hvc1 corregge il tag HEVC (hev1 -> hvc1) per compatibilita Apple/QuickTime,
@@ -496,7 +507,7 @@ def build_maintenance_cmd(src: Path, dst: Path, opts: dict, probe: dict):
         for tag in STATS_TAGS_MKV:
             if tag not in ("BPS", "BPS-eng"):
                 cmd += ["-metadata:s:v:0", f"{tag}="]
-    cmd += [str(dst)]
+    cmd += phone_tag_args(probe, dst) + [str(dst)]
     return cmd
 
 
@@ -700,6 +711,8 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
             cmd += ["-c:s", "copy"]
 
     cmd += ["-map_metadata", "0"]
+    if opts.get("pass_num") != 1:
+        cmd += phone_tag_args(probe, dst)
     if opts.get("pass_num") == 1:
         # pass 1: analysis only, nothing is written (audio and subtitles are not needed)
         cmd += ["-an", "-sn", "-f", "null", os.devnull]
@@ -754,6 +767,7 @@ def build_postmux_subs_cmd(encoded_path: Path, src: Path, probe: dict, opts: dic
                         "ASS/SSA, mantiene testo e timing).")
         cmd += ["-c:s", sub_codec]
 
+    cmd += phone_tag_args(probe, dst)       # this remux would otherwise drop the camera tags again
     cmd.append(str(dst))
     return cmd
 
