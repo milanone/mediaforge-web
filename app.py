@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from fractions import Fraction
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory, abort, Response
@@ -83,7 +84,7 @@ def resolve_bin_path(rel_path: str, source_type: str) -> Path:
 
 def ffprobe_json(path: Path):
     r = subprocess.run(
-        [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+        [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", str(path)],
         capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
     )
     return json.loads(r.stdout or "{}")
@@ -256,6 +257,9 @@ def audio_output_kbps(opts, probe):
     idx = opts.get("audio_indices")
     chosen = audio if idx is None else [audio[i] for i in idx if 0 <= i < len(audio)]
     mode = opts.get("audio_mode", "copy")
+    if film_speed(opts) != 1.0 and mode not in AUDIO_DEFAULT_BITRATE:     # re-encoded like the source
+        rates = [speed_audio_codec(s)[1] for s in chosen]
+        return None if None in rates else float(sum(rates))
     total = 0.0
     for s in chosen:
         if mode in AUDIO_DEFAULT_BITRATE:           # re-encoded at a fixed bitrate
@@ -545,6 +549,145 @@ def hw_plan(opts: dict, video, filters):
     return "decode"
 
 
+# --- Film speed change: every frame is kept and played at another rate (25 -> 23.976 makes the film longer). Unlike
+# the FPS choice, which drops frames and keeps the duration. Same rules as the desktop app (MediaForge.pyw).
+SPEED_NONE = "As is"
+SPEED_CHOICES = {SPEED_NONE: 1.0,      # playback speed applied to the film (new rate / old rate)
+                 "25 → 23.976": 24000 / 1001 / 25, "25 → 24": 24 / 25,
+                 "23.976 → 25": 25 * 1001 / 24000, "24 → 25": 25 / 24,
+                 "24 → 23.976": 1000 / 1001, "23.976 → 24": 1001 / 1000}
+SPEED_STARTS = {"25 → 23.976": "25/1", "25 → 24": "25/1", "23.976 → 25": "24000/1001", "24 → 25": "24/1",
+                "24 → 23.976": "24/1", "23.976 → 24": "24000/1001"}
+# source codec -> (encoder, name) of a re-encoded track; any other codec (DTS, TrueHD...) goes to AC-3 or AAC
+SPEED_ENCODERS = {"aac": ("aac", "AAC"), "ac3": ("ac3", "AC-3"), "eac3": ("eac3", "E-AC-3"),
+                  "mp3": ("libmp3lame", "MP3"), "opus": ("libopus", "Opus"), "flac": ("flac", "FLAC")}
+
+
+def film_speed(opts: dict) -> float:
+    """Playback speed chosen for the whole film, 1.0 when none applies (audio only, maintenance, video copied)."""
+    if opts.get("audio_only") or opts.get("mode") in ("fix_hvc1", "fix_bitrate") or opts.get("codec") == COPY_VIDEO:
+        return 1.0
+    return SPEED_CHOICES.get(opts.get("speed"), 1.0)
+
+
+def clock_seconds(text) -> float:
+    """Seconds of a time as ffmpeg takes it: "90", "1:30" or "0:01:30.5". 0 when empty or not a time."""
+    total = 0.0
+    try:
+        for part in str(text or "0").split(":"):
+            total = total * 60 + float(part)
+    except ValueError:
+        return 0.0
+    return total
+
+
+def film_speed_rate(opts: dict, video: dict, speed: float):
+    """Frame rate of the output as an exact fraction "num/den": source rate (or the FPS choice) times the speed."""
+    base = str(opts.get("fps") or "") or (video or {}).get("r_frame_rate")
+    try:
+        rate = Fraction(base) * Fraction(speed).limit_denominator(10000)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return f"{rate.numerator}/{rate.denominator}" if rate > 0 else None
+
+
+def film_speed_warning(opts: dict, video: dict):
+    """A message when the film is not at the frame rate the chosen speed change starts from, else None."""
+    if film_speed(opts) == 1.0:
+        return None
+    try:
+        start = float(Fraction(SPEED_STARTS[opts["speed"]]))
+        real = float(Fraction(video["r_frame_rate"]))
+        result = float(Fraction(film_speed_rate(opts, video, film_speed(opts))))
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    if abs(real - start) <= 0.005:
+        return None
+    return (f"The film is at {real:.3f} fps, the speed change {opts['speed']} starts from {start:.3f} fps: "
+            f"the result will be at {result:.3f} fps.")
+
+
+def speed_audio_codec(stream: dict):
+    """Encoder, bitrate in kbps (None = lossless) and name for an audio track that has to be re-encoded: the source's
+    codec and declared bitrate when ffmpeg can write them, within the encoder's limits."""
+    codec = stream.get("codec_name", "")
+    channels = int(stream.get("channels") or 2)
+    if codec.startswith("pcm_"):
+        return codec, None, "PCM"
+    encoder, name = SPEED_ENCODERS.get(codec) or (("ac3", "AC-3") if channels > 2 else ("aac", "AAC"))
+    if encoder == "flac":
+        return encoder, None, name
+    kbps = (640 if encoder in ("ac3", "eac3") else 448) if channels > 2 else 192
+    if codec in SPEED_ENCODERS:
+        try:
+            kbps = round(int(stream["bit_rate"]) / 1000)
+        except (KeyError, TypeError, ValueError):
+            pass
+    limit = {"ac3": 640, "libmp3lame": 320, "libopus": 510, "eac3": 1536, "aac": 512}[encoder]
+    return encoder, max(32, min(kbps, limit)), name
+
+
+def speed_audio_filter(speed: float, keep_pitch: bool, sample_rate: int) -> str:
+    if keep_pitch:
+        return f"atempo={speed:.9f}"
+    return f"asetrate={round(sample_rate * speed)},aresample={sample_rate}"     # like a tape
+
+
+def film_speed_audio_args(opts: dict, audio: list, speed: float) -> list:
+    """Codec, bitrate and filter of every audio track of a film whose speed changes (they cannot be copied).
+    audio = the source streams in output order. "Copy" keeps codec and bitrate of the source as far as possible."""
+    args = []
+    fixed = opts.get("audio_mode", "copy")
+    for n, stream in enumerate(audio):
+        rate = int(stream.get("sample_rate") or 48000)
+        if fixed in AUDIO_DEFAULT_BITRATE:
+            encoder, kbps = fixed, opts.get("audio_bitrate") or AUDIO_DEFAULT_BITRATE[fixed]
+        else:
+            encoder, kbps, _name = speed_audio_codec(stream)
+        args += [f"-c:a:{n}", encoder]
+        if kbps:
+            args += [f"-b:a:{n}", f"{kbps}k"]
+        if fixed == "mp3":
+            args += [f"-ar:a:{n}", "44100"]
+        chain = speed_audio_filter(speed, opts.get("keep_pitch", True), rate)
+        if encoder == "libopus" and int(stream.get("channels") or 2) == 6:
+            chain += ",aformat=channel_layouts=5.1"     # libopus refuses the "5.1(side)" layout
+        args += [f"-filter:a:{n}", chain]
+        for tag in STATS_TAGS_MKV:
+            args += [f"-metadata:s:a:{n}", f"{tag}="]
+    return args
+
+
+def film_speed_chapters(probe: dict, opts: dict, path: Path):
+    """Writes the chapters of the source at their new times in an ffmetadata file (ffmpeg has no option to scale
+    them) and returns its path; None when there is no speed change or there are no chapters."""
+    speed = film_speed(opts)
+    chapters = probe.get("chapters") or []
+    if speed == 1.0 or not chapters:
+        return None
+    first = clock_seconds(opts.get("start"))
+    length = clock_seconds(opts.get("duration")) or None
+    lines = [";FFMETADATA1"]
+    for c in chapters:
+        start, end = float(c["start_time"]) - first, float(c["end_time"]) - first
+        if length is not None:
+            end = min(end, length)
+        start = max(start, 0.0)
+        if end <= start:
+            continue
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(start / speed * 1000)}",
+                  f"END={round(end / speed * 1000)}"]
+        title = (c.get("tags") or {}).get("title")
+        if title:
+            for ch in "\\=;#\n":
+                title = title.replace(ch, "\\" + ch)
+            lines.append(f"title={title}")
+    if len(lines) == 1:
+        return None
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
     if opts.get("mode") in ("fix_hvc1", "fix_bitrate"):
         return build_maintenance_cmd(src, dst, opts, probe)
@@ -560,8 +703,24 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
     if opts.get("start"):
         cmd += ["-ss", opts["start"]]
     cmd += ["-i", str(src)]
+    speed = film_speed(opts)
+    subs_input = chapters_input = None
+    if speed != 1.0:
+        # Subtitles are taken from the film opened a second time with its timestamps scaled: they are copied, only
+        # retimed. The chapters come from a file written beforehand (film_speed_chapters), if any.
+        n_inputs = 1
+        picked = opts.get("sub_indices")
+        if opts.get("subs_mode", "copy") not in ("no", "mux") and (subs if picked is None else picked):
+            if opts.get("start"):
+                cmd += ["-ss", opts["start"]]
+            cmd += ["-itsscale", f"{1 / speed:.12f}", "-i", str(src)]
+            subs_input, n_inputs = n_inputs, n_inputs + 1
+        if opts.get("speed_chapters") and opts.get("pass_num") != 1:
+            cmd += ["-i", str(opts["speed_chapters"])]
+            chapters_input = n_inputs
     if opts.get("duration"):
-        cmd += ["-t", opts["duration"]]
+        # -t limits the OUTPUT: the chosen portion of the source lasts duration / speed there
+        cmd += ["-t", f"{clock_seconds(opts['duration']) / speed:.3f}" if speed != 1.0 else opts["duration"]]
 
     # Un trim (-ss/-t) invalida i tag statistici mkvmerge (STATS_TAGS_MKV)
     # anche su uno stream lasciato in "copia": ffmpeg ricalcola da solo
@@ -609,10 +768,10 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
     if not escludi_subs:
         if sub_indices is None:
             if subs:
-                cmd += ["-map", "0:s?"]
+                cmd += ["-map", f"{subs_input or 0}:s?"]
         else:
             for i in sub_indices:
-                cmd += ["-map", f"0:s:{i}"]
+                cmd += ["-map", f"{subs_input or 0}:s:{i}"]
 
     codec = opts.get("codec", "hevc_qsv")
     copy_video = codec == COPY_VIDEO   # "Copia originale": the video stream is passed through, no filter applies
@@ -624,8 +783,14 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
         # unico filtro = limite di risoluzione: scaling sulla GPU (scale_qsv)
         size = hw_cap_size(video, opts.get("resolution_cap"))
         filters = [f"scale_qsv=w={size[0]}:h={size[1]}"]
+    if speed != 1.0:
+        filters = filters + [f"setpts=PTS/{speed:.12f}"]     # only timestamps: works on GPU frames too
     if filters:
         cmd += ["-vf", ",".join(filters)]
+    if speed != 1.0:
+        rate = film_speed_rate(opts, video, speed)
+        if rate:
+            cmd += ["-r", rate]         # one output frame per source frame at the new rate (none dropped or doubled)
 
     quality = str(opts.get("quality", 23))
     preset = opts.get("preset") if opts.get("preset") in PRESETS else None
@@ -687,12 +852,21 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
         nota_codifica.append("vflip")
 
     audio_mode = opts.get("audio_mode", "copy")
-    cmd += audio_codec_args(audio_mode, opts.get("audio_bitrate"))
-    if audio_mode != "copy" or trim_attivo:
+    if speed != 1.0:
+        nota_codifica.append(f"speed {opts['speed']}".replace("\u2192", "->")
+                             + ("" if opts.get("keep_pitch", True) else ", pitch follows"))
+        chosen = audio if audio_indices is None else [audio[i] for i in audio_indices if 0 <= i < len(audio)]
+        if opts.get("pass_num") != 1:       # pass 1 writes no audio
+            cmd += film_speed_audio_args(opts, chosen, speed)
+        if chosen:
+            nota_codifica.append("audio re-encoded")
+    else:
+        cmd += audio_codec_args(audio_mode, opts.get("audio_bitrate"))
+    if speed == 1.0 and (audio_mode != "copy" or trim_attivo):
         for i in range(n_audio_out):
             for tag in STATS_TAGS_MKV:
                 cmd += [f"-metadata:s:a:{i}", f"{tag}="]
-    if audio_mode != "copy":
+    if speed == 1.0 and audio_mode != "copy":
         bitrate_audio = opts.get("audio_bitrate") or AUDIO_DEFAULT_BITRATE.get(audio_mode)
         nota_codifica.append(f"audio {audio_mode} {bitrate_audio}k".strip())
 
@@ -709,8 +883,15 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
             cmd += ["-c:s", "srt"]
         else:
             cmd += ["-c:s", "copy"]
+        if speed != 1.0:
+            for n in range(len(subs) if sub_indices is None else len(sub_indices)):
+                for tag in STATS_TAGS_MKV:
+                    cmd += [f"-metadata:s:s:{n}", f"{tag}="]
 
     cmd += ["-map_metadata", "0"]
+    if speed != 1.0:
+        # never the source's own chapters here: their times would be wrong in the retimed film
+        cmd += ["-map_chapters", str(chapters_input) if chapters_input is not None else "-1"]
     if opts.get("pass_num") != 1:
         cmd += phone_tag_args(probe, dst)
     if opts.get("pass_num") == 1:
@@ -742,13 +923,18 @@ def build_postmux_subs_cmd(encoded_path: Path, src: Path, probe: dict, opts: dic
     sub_indices = opts.get("sub_indices")
     idxs = list(range(len(subs))) if sub_indices is None else sub_indices
 
+    speed = film_speed(opts)
     cmd = [FFMPEG, "-y", "-i", str(encoded_path)]
     if opts.get("start"):
         cmd += ["-ss", opts["start"]]
+    if speed != 1.0:
+        cmd += ["-itsscale", f"{1 / speed:.12f}"]
     cmd += ["-i", str(src)]
     if opts.get("duration"):
-        cmd += ["-t", opts["duration"]]
+        cmd += ["-t", f"{clock_seconds(opts['duration']) / speed:.3f}" if speed != 1.0 else opts["duration"]]
     cmd += ["-map", "0", "-map_metadata", "0"]
+    if speed != 1.0:
+        cmd += ["-map_chapters", "0"]     # the retimed ones of the encoded file, never the source's
     for i in idxs:
         cmd += ["-map", f"1:s:{i}"]
     cmd += ["-c", "copy"]
@@ -969,6 +1155,8 @@ def run_encode(job_id, src_path: Path, dst_path: Path, opts: dict, probe: dict):
             duration = float(opts["duration"])
         except ValueError:
             pass
+    if duration:
+        duration = duration / film_speed(opts)     # progress and bitrate refer to the output
     job["duration"] = duration
     audio_kbps = audio_output_kbps(opts, probe)   # subtracted from ffmpeg's whole-file bitrate (see record_progress)
     job["audio_kbps"] = audio_kbps
@@ -1008,7 +1196,11 @@ def run_encode(job_id, src_path: Path, dst_path: Path, opts: dict, probe: dict):
         job["progress"] = 0
         opts = dict(opts, pass_num=2)
 
+    chapters_dir = None
     try:
+        if film_speed(opts) != 1.0 and probe.get("chapters"):
+            chapters_dir = Path(tempfile.mkdtemp(prefix="mediaforge_chapters_"))
+            opts = dict(opts, speed_chapters=film_speed_chapters(probe, opts, chapters_dir / "chapters.txt"))
         while True:
             opts_attempt = dict(opts, subs_mode="no") if defer_subs else opts
             dst_attempt = (dst_path.with_name(f".{dst_path.stem}.novosub{dst_path.suffix}")
@@ -1113,6 +1305,8 @@ def run_encode(job_id, src_path: Path, dst_path: Path, opts: dict, probe: dict):
     finally:
         if pass_dir:
             shutil.rmtree(pass_dir, ignore_errors=True)
+        if chapters_dir:
+            shutil.rmtree(chapters_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1217,6 +1411,7 @@ def run_predict(job_id, src_path: Path, opts: dict, probe: dict, starts, clip_se
                 return
             pred["samples"].append({"start": round(start, 1), "kbps": round(bit_s / 1000, 1)})
             pred["done"] = i
+        duration = duration / film_speed(opts) if duration else duration
         res = summarize_bitrates([s["kbps"] for s in pred["samples"]], duration)
         pred["result"] = {k: round(v, 1) for k, v in res.items()}
         pred["result"]["duration"] = duration
@@ -1529,7 +1724,8 @@ def preview():
     dst = OUTPUT_DIR / ("preview" + container_ext(data, src))
     cmd = build_cmd(src, dst, data, probe)
     video, _, _, _ = simplify_streams(probe)
-    return jsonify({"cmd": " ".join(cmd), "warnings": ar_warnings(data, video)})
+    speed_warning = film_speed_warning(data, video)
+    return jsonify({"cmd": " ".join(cmd), "warnings": ar_warnings(data, video) + ([speed_warning] if speed_warning else [])})
 
 
 @app.route("/api/frame_preview", methods=["POST"])
@@ -1640,7 +1836,8 @@ def describe_job(data, probe, src_path, out_name):
                 kbps = AUDIO_DEFAULT_BITRATE[am]
             what = f"{am.upper()} {kbps} kb/s"
         else:
-            what = "Copia originale"
+            what = ("Re-encoded (film speed), codec and bitrate of the source" if film_speed(data) != 1.0
+                    else "Copia originale")
         idx = data.get("audio_indices")
         return [["Audio", what + ("" if idx is None else f" ({len(idx)} tracce scelte)")]]
 
@@ -1665,6 +1862,8 @@ def describe_job(data, probe, src_path, out_name):
             rows.append(["FPS", str(data["fps"])])
         if data.get("flip"):
             rows.append(["Capovolgi", str(data["flip"])])
+        if film_speed(data) != 1.0:
+            rows.append(["Film speed", f"{data['speed']}" + ("" if data.get("keep_pitch", True) else ", pitch follows")])
         if data.get("ar_mode") and data["ar_mode"] != "none":
             rows.append(["Aspect ratio", f"{data['ar_mode']} {data.get('ar_ratio') or ''}".strip()])
     rows += audio_rows()

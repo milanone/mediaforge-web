@@ -23,6 +23,8 @@ encoding rules, different plumbing (files on the server, jobs in the background,
   times, with a button that draws a new set of random points) with the current settings and shows the bitrate of each,
   mean/min/max and the predicted video size; an estimate, not a promise. One run on a 4K series with 20 clips of 0.2 min gave
   2300 and 2400 kbps against about 2100 for the full encode: stable, but about 10-14% high
+- "Film speed": re-encodes a whole film at another frame rate keeping every frame (e.g. 25 → 23.976 makes it 4.3% longer),
+  with all audio tracks re-encoded (voices keep their pitch, or not) and subtitles and chapters retimed
 - "Copia originale" in the video codec menu: the video stream is copied as it is (no re-encode) and every video option is switched off; audio, subtitles, trim and container still apply
 - **While a conversion runs the page shows only that conversion**: its parameters (source, output, codec, CRF or target
   bitrate, preset, resolution cap, audio, subtitles, trim, container), progress bar, live charts, log and the buttons to

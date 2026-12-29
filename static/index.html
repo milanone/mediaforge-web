@@ -357,6 +357,19 @@
         </select>
       </div>
       <div class="field">
+        <label>Film speed</label>
+        <select id="speed" onchange="onSpeedChange()" title="Plays every frame at another rate (e.g. 25 → 23.976 makes the film 4.3% longer). All audio tracks are re-encoded; subtitles and chapters are retimed. Different from FPS, which drops frames and keeps the duration.">
+          <option value="">As is</option>
+          <option value="25 → 23.976">25 → 23.976</option>
+          <option value="25 → 24">25 → 24</option>
+          <option value="23.976 → 25">23.976 → 25</option>
+          <option value="24 → 25">24 → 25</option>
+          <option value="24 → 23.976">24 → 23.976</option>
+          <option value="23.976 → 24">23.976 → 24</option>
+        </select>
+        <label title="On: voices keep their pitch. Off: the pitch follows the speed."><input type="checkbox" id="keepPitch" checked disabled onchange="schedulePreview()"> Keep pitch</label>
+      </div>
+      <div class="field">
         <label>Contenitore</label>
         <select id="container" onchange="schedulePreview()">
           <option value="mkv">MKV</option>
@@ -494,13 +507,14 @@ const PRESET_LABELS = {
 // "Copia originale" (codec value "copy"): the video is passed through, so every video option is switched off
 // (the container, trim, audio and subtitles stay). Same ids as above; leaving the mode restores the normal state.
 const COPY_VIDEO_DISABLED = ['quality', 'qualityAutoBtn', 'rateMode', 'bitrateKbps', 'twoPass', 'predN', 'predMin', 'predTimes',
-  'predDiceBtn', 'predictBtn', 'resCap', 'fps', 'fpsDetectBtn', 'flip', 'preset', 'lookAhead', 'arMode', 'arRatio'];
+  'predDiceBtn', 'predictBtn', 'resCap', 'fps', 'fpsDetectBtn', 'flip', 'speed', 'keepPitch', 'preset', 'lookAhead', 'arMode', 'arRatio'];
 function updateCopyMode() {
   const copy = document.getElementById('codec').value === 'copy';
   COPY_VIDEO_DISABLED.forEach(id => { const el = document.getElementById(id); if (el) el.disabled = copy; });
   document.querySelectorAll('input[name="predMode"]').forEach(el => { el.disabled = copy; });
   document.getElementById('predictBox').style.opacity = copy ? '0.5' : '';
   if (!copy) {   // give each control back the state its own rule wants
+    document.getElementById('keepPitch').disabled = !document.getElementById('speed').value;
     onRateModeChange();
     onPredictModeChange();
   }
@@ -524,6 +538,11 @@ async function loadEncoders() {
   buildPresetOptions();
 
   if (data.audio_default_bitrate) audioDefaultBitrate = data.audio_default_bitrate;
+}
+
+function onSpeedChange() {
+  document.getElementById('keepPitch').disabled = !document.getElementById('speed').value;
+  schedulePreview();
 }
 
 function onAudioModeChange() {
@@ -1106,6 +1125,8 @@ function collectOpts() {
     resolution_cap: document.getElementById('resCap').value ? parseInt(document.getElementById('resCap').value) : null,
     fps: document.getElementById('fps').value || null,
     flip: document.getElementById('flip').value || null,
+    speed: document.getElementById('speed').value || null,
+    keep_pitch: document.getElementById('keepPitch').checked,
     container: document.getElementById('container').value,
     audio_mode: document.getElementById('audioMode').value,
     audio_bitrate: document.getElementById('audioBitrate').value || null,
