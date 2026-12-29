@@ -422,6 +422,18 @@ def ar_warnings(opts, video):
     return out
 
 
+# Deinterlacing (bwdif): one output frame per frame (25 i -> 25 p), or one per field (25 i -> 50 p).
+# Same values as the desktop app's DEINTERLACE_CHOICES.
+DEINTERLACE_MODES = {"frame": "send_frame", "field": "send_field"}
+
+
+def deinterlace_mode(opts):
+    """bwdif mode chosen for the video, None when it does not apply (off, or video copied as it is)."""
+    if opts.get("codec") == COPY_VIDEO:
+        return None
+    return DEINTERLACE_MODES.get(opts.get("deinterlace"))
+
+
 def build_filters(opts, video, bake_ar=False):
     """bake_ar=True e usato SOLO dall'anteprima fotogramma. Crop/pad/stretch
     ridisegnano gia i pixel per davvero, quindi usano la stessa espressione sia
@@ -430,6 +442,11 @@ def build_filters(opts, video, bake_ar=False):
     mostrerebbe, quindi SOLO in questo caso l'anteprima usa un filtro diverso
     che 'cuoce' fisicamente il rapporto ridimensionando la larghezza."""
     filters = []
+    deint = deinterlace_mode(opts)
+    if deint:
+        # first in the chain: the fields must be rebuilt before any scaling (hw_plan() then keeps the other
+        # filters in software)
+        filters.append(f"bwdif=mode={deint}:parity=auto:deint=all")
     cap = opts.get("resolution_cap")
     if cap and video:
         w, h = video.get("width"), video.get("height")
@@ -583,9 +600,11 @@ def clock_seconds(text) -> float:
 
 def film_speed_rate(opts: dict, video: dict, speed: float):
     """Frame rate of the output as an exact fraction "num/den": source rate (or the FPS choice) times the speed."""
-    base = str(opts.get("fps") or "") or (video or {}).get("r_frame_rate")
+    base = str(opts.get("fps") or "")
+    fields = 2 if not base and deinterlace_mode(opts) == "send_field" else 1
+    base = base or (video or {}).get("r_frame_rate")
     try:
-        rate = Fraction(base) * Fraction(speed).limit_denominator(10000)
+        rate = Fraction(base) * fields * Fraction(speed).limit_denominator(10000)
     except (TypeError, ValueError, ZeroDivisionError):
         return None
     return f"{rate.numerator}/{rate.denominator}" if rate > 0 else None
@@ -844,6 +863,8 @@ def build_cmd(src: Path, dst: Path, opts: dict, probe: dict, hw: bool = True):
     ar_mode = "none" if copy_video else (opts.get("ar_mode") or "none")
     if ar_mode != "none":
         nota_codifica.append(f"{ar_mode} {opts.get('ar_ratio', '')}".strip())
+    if deinterlace_mode(opts):
+        nota_codifica.append(f"deinterlace bwdif {deinterlace_mode(opts)}")
     if not copy_video and opts.get("fps"):
         nota_codifica.append(f"fps={opts['fps']}")
     if not copy_video and opts.get("flip") == "h":
@@ -1860,6 +1881,8 @@ def describe_job(data, probe, src_path, out_name):
             rows.append(["Risoluzione massima", f"{data['resolution_cap']}p"])
         if data.get("fps"):
             rows.append(["FPS", str(data["fps"])])
+        if deinterlace_mode(data):
+            rows.append(["Deinterlace", "double frame rate" if data["deinterlace"] == "field" else "same frame rate"])
         if data.get("flip"):
             rows.append(["Capovolgi", str(data["flip"])])
         if film_speed(data) != 1.0:

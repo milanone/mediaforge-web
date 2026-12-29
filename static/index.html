@@ -349,6 +349,14 @@
         <div id="fpsDetectMsg" style="font-size:0.78rem;color:var(--muted);margin-top:4px"></div>
       </div>
       <div class="field">
+        <label>Deinterlace</label>
+        <select id="deinterlace" onchange="schedulePreview()" title="For interlaced footage (DVD, TV, camcorder), method bwdif. Same frame rate: 25 interlaced -> 25 fps, smaller file. Double frame rate: one frame per field, 25 -> 50 fps, smoother motion.">
+          <option value="">Off</option>
+          <option value="frame">Same frame rate</option>
+          <option value="field">Double frame rate</option>
+        </select>
+      </div>
+      <div class="field">
         <label>Capovolgi</label>
         <select id="flip" onchange="schedulePreview()">
           <option value="">Nessuno</option>
@@ -507,7 +515,7 @@ const PRESET_LABELS = {
 // "Copia originale" (codec value "copy"): the video is passed through, so every video option is switched off
 // (the container, trim, audio and subtitles stay). Same ids as above; leaving the mode restores the normal state.
 const COPY_VIDEO_DISABLED = ['quality', 'qualityAutoBtn', 'rateMode', 'bitrateKbps', 'twoPass', 'predN', 'predMin', 'predTimes',
-  'predDiceBtn', 'predictBtn', 'resCap', 'fps', 'fpsDetectBtn', 'flip', 'speed', 'keepPitch', 'preset', 'lookAhead', 'arMode', 'arRatio'];
+  'predDiceBtn', 'predictBtn', 'resCap', 'fps', 'fpsDetectBtn', 'deinterlace', 'flip','speed', 'keepPitch', 'preset', 'lookAhead', 'arMode', 'arRatio'];
 function updateCopyMode() {
   const copy = document.getElementById('codec').value === 'copy';
   COPY_VIDEO_DISABLED.forEach(id => { const el = document.getElementById(id); if (el) el.disabled = copy; });
@@ -1124,6 +1132,7 @@ function collectOpts() {
     look_ahead: document.getElementById('lookAhead').checked,
     resolution_cap: document.getElementById('resCap').value ? parseInt(document.getElementById('resCap').value) : null,
     fps: document.getElementById('fps').value || null,
+    deinterlace: document.getElementById('deinterlace').value || null,
     flip: document.getElementById('flip').value || null,
     speed: document.getElementById('speed').value || null,
     keep_pitch: document.getElementById('keepPitch').checked,
